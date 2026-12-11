@@ -11,7 +11,13 @@ use crate::wsl::{self, decode, exec_args};
 use serde_json::{json, Value};
 use std::time::Duration;
 
-const DELAI_DEFAUT_S: u64 = 120;
+/// Durée de vie d'une commande sans `timeout_s` : une installation qui part
+/// de zéro (apt, npm, cargo) dépasse souvent deux minutes.
+const DELAI_DEFAUT_S: u64 = 1800;
+/// Le modèle récupère la main au plus tard après ce temps, la commande
+/// continuant de tourner : il lit la suite avec `wsl_read` au lieu de rester
+/// bloqué, et rien n'est tué en plein travail.
+const RENDRE_MAIN: Duration = Duration::from_secs(45);
 const DELAI_MAX_S: u64 = 1800;
 /// Le démarrage d'une distribution arrêtée s'ajoute au délai de la commande.
 const MARGE_DEMARRAGE: Duration = Duration::from_secs(45);
@@ -71,7 +77,7 @@ pub fn tools_list() -> Value {
                 "command": str_prop("Commande bash"),
                 "distro": distro(),
                 "cwd": str_prop("Dossier de travail : chemin Linux (/home/…, ~/projet) ou Windows (C:\\…). Défaut : ~"),
-                "timeout_s": { "type": "integer", "description": "Délai en secondes (défaut 120, max 1800)" },
+                "timeout_s": { "type": "integer", "description": "Durée de vie maximale de la commande en secondes (défaut et max 1800). La main vous revient de toute façon après 45 s au plus : une commande encore en cours rend un `session` à lire avec wsl_read." },
                 "as_root": root(),
                 "sudo_password": str_prop("Mot de passe sudo : écrivez exactement {{secret:wsl-sudo-<distro>}}, jamais le mot de passe lui-même — Locaryn y met la valeur du coffre. Pas encore dans le coffre : demandez-le avec ask_secret (name=\"wsl-sudo-<distro>\")."),
             }),
@@ -103,7 +109,7 @@ pub fn tools_list() -> Value {
                 },
                 "enter": { "type": "boolean", "description": "Appuyer sur Entrée après le texte (défaut true). Sans effet avec keys." },
                 "ctrl_c": { "type": "boolean", "description": "Envoyer Ctrl+C au lieu d'un texte" },
-                "wait_s": { "type": "integer", "description": "Attente maximale (défaut 5 s)" },
+                "wait_s": { "type": "integer", "description": "Attente maximale de la question suivante ou de la fin (défaut 15 s, max 120)" },
             }),
             &["session"],
         ),
@@ -112,7 +118,7 @@ pub fn tools_list() -> Value {
             "Relit ce que le programme d'une session a affiché depuis la dernière lecture (il travaille encore, ou il a fini).",
             json!({
                 "session": str_prop("Identifiant rendu par wsl_start"),
-                "wait_s": { "type": "integer", "description": "Attente maximale de nouvelle sortie (défaut 5 s)" },
+                "wait_s": { "type": "integer", "description": "Attente maximale (défaut 30 s, max 120). Rend plus tôt à la fin du programme ou à une question ; un simple silence ne rend pas la main." },
             }),
             &["session"],
         ), lecture.clone()),
@@ -337,12 +343,8 @@ async fn run(args: &Value) -> Result<Value, String> {
         delai,
     )
     .await?;
-    let (r, fin) = crate::sessions::attendre_avec(
-        &id,
-        Duration::from_secs(delai) + MARGE_DEMARRAGE,
-        Some(&semble_invite),
-    )
-    .await?;
+    let rendre_main = RENDRE_MAIN.min(Duration::from_secs(delai) + MARGE_DEMARRAGE);
+    let (r, fin) = crate::sessions::attendre_avec(&id, rendre_main, Some(&semble_invite)).await?;
     let sortie = r["output"].as_str().unwrap_or_default().to_string();
     let mut rep = json!({
         "distro": distro,
@@ -381,6 +383,18 @@ async fn run(args: &Value) -> Result<Value, String> {
                 format!("sudo attend un mot de passe. Relancez avec sudo_password = {{{{secret:wsl-sudo-{distro}}}}} (s'il n'est pas encore dans le coffre, ask_secret le fait saisir à l'utilisateur sans que vous le voyiez), demandez wsl_allow_sudo, ou répondez à la session avec wsl_send (input = {{{{secret:wsl-sudo-{distro}}}}}).")
             } else {
                 "La commande attend une réponse (question, menu, mot de passe) : répondez avec wsl_send (input, ou keys pour un menu plein écran), relisez la suite avec wsl_read, ou arrêtez-la avec wsl_stop.".to_string()
+            });
+        }
+        crate::sessions::FinAtteinte::Delai
+            if rendre_main < Duration::from_secs(delai) + MARGE_DEMARRAGE =>
+        {
+            // Toujours en cours : on rend la main sans rien tuer.
+            rep["running"] = json!(true);
+            rep["session"] = json!(id);
+            rep["note"] = json!(if sortie.trim().is_empty() {
+                "Toujours en cours, sans rien afficher. Attendez la suite avec wsl_read (wait_s jusqu'à 120). Si elle attend une saisie silencieuse, répondez avec wsl_send ; wsl_stop pour l'arrêter."
+            } else {
+                "Toujours en cours (sortie ci-dessus). Attendez la suite avec wsl_read (wait_s jusqu'à 120) — inutile de relancer la commande ; wsl_stop pour l'arrêter."
             });
         }
         crate::sessions::FinAtteinte::Delai => {

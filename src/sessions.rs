@@ -231,8 +231,10 @@ async fn rendre(id: &str) -> Result<Value, String> {
             r["exit_code"] = json!(code);
             s.remove(id);
         }
-        None if silencieux => {
-            r["note"] = json!("Le programme attend sans doute une entrée : répondez avec wsl_send (input), relisez avec wsl_read, ou arrêtez-le avec wsl_stop.");
+        // Une question à l'écran : on le dit. Un simple silence (compilation,
+        // téléchargement) n'en est pas une : relire suffit.
+        None if silencieux && crate::tools::semble_invite(&propre) => {
+            r["note"] = json!("Le programme attend une réponse : répondez avec wsl_send (input, ou keys pour un menu), relisez avec wsl_read, ou arrêtez-le avec wsl_stop.");
         }
         None => {
             r["note"] = json!("Le programme travaille encore : relisez la suite avec wsl_read.");
@@ -500,12 +502,21 @@ pub async fn send(args: &Value) -> Result<Value, String> {
             *v = Instant::now();
         };
     }
-    attendre(id, attente(args, 5)).await
+    // Après une réponse, on attend la question suivante ou la fin, pas le
+    // premier silence.
+    attendre_avec(id, attente(args, 15), Some(&crate::tools::semble_invite))
+        .await
+        .map(|(v, _)| v)
 }
 
 pub async fn read(args: &Value) -> Result<Value, String> {
     let id = texte(args, "session").ok_or("session est obligatoire (rendue par wsl_start)")?;
-    attendre(id, attente(args, 5)).await
+    // Un silence seul ne rend pas la main : une compilation se tait des
+    // dizaines de secondes, et chaque relecture coûtait une action au modèle.
+    // On rend à la fin, à une question, ou au bout de `wait_s`.
+    attendre_avec(id, attente(args, 30), Some(&crate::tools::semble_invite))
+        .await
+        .map(|(v, _)| v)
 }
 
 pub async fn stop(args: &Value) -> Result<Value, String> {
