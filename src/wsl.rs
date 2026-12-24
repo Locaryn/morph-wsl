@@ -207,14 +207,22 @@ pub fn analyser_liste(texte: &str) -> Vec<Distro> {
         .collect()
 }
 
-/// La distribution demandée, ou celle par défaut.
+/// La distribution demandée, ou celle par défaut. Éteinte, elle met de longues
+/// secondes à démarrer : on le dit, plutôt que de laisser un écran vide.
 pub async fn choisir(demandee: Option<&str>) -> Result<String, String> {
-    let liste = distributions().await?;
+    let distro = trouver(distributions().await?, demandee)?;
+    if distro.state.eq_ignore_ascii_case("stopped") {
+        crate::mcp::progres(&format!("Démarrage de {}…\n", distro.name));
+    }
+    Ok(distro.name)
+}
+
+fn trouver(liste: Vec<Distro>, demandee: Option<&str>) -> Result<Distro, String> {
     if let Some(nom) = demandee.filter(|n| !n.trim().is_empty()) {
         return liste
             .iter()
             .find(|d| d.name.eq_ignore_ascii_case(nom.trim()))
-            .map(|d| d.name.clone())
+            .cloned()
             .ok_or_else(|| {
                 let noms: Vec<&str> = liste.iter().map(|d| d.name.as_str()).collect();
                 format!(
@@ -227,7 +235,7 @@ pub async fn choisir(demandee: Option<&str>) -> Result<String, String> {
         .iter()
         .find(|d| d.default)
         .or_else(|| liste.first())
-        .map(|d| d.name.clone())
+        .cloned()
         .ok_or_else(|| {
             "Aucune distribution WSL installée. « wsl --install -d Ubuntu » en installe une.".into()
         })
@@ -274,6 +282,12 @@ mod tests {
         assert_eq!(liste[1].state, "Running");
         assert!(!liste[1].default);
         assert_eq!(liste[2].version, 1);
+        assert_eq!(trouver(liste.clone(), None).unwrap().name, "Ubuntu");
+        assert_eq!(
+            trouver(liste.clone(), Some("ubuntu-22.04")).unwrap().state,
+            "Running"
+        );
+        assert!(trouver(liste, Some("Arch")).is_err());
     }
 
     #[test]

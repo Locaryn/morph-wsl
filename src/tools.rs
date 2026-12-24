@@ -263,14 +263,6 @@ pub fn catastrophique(commande: &str) -> Option<&'static str> {
         .find(|motif| bas.contains(motif))
 }
 
-/// La sortie en direct sans les avis de WSL lui-même (« wsl: Failed to start
-/// the systemd user session… ») : ils ne viennent pas de la commande.
-pub fn sans_avis_wsl(t: &str) -> String {
-    t.split_inclusive('\n')
-        .filter(|l| !l.starts_with("wsl: "))
-        .collect()
-}
-
 /// Valider sudo une fois avec le mot de passe lu sur l'entrée standard, puis
 /// lancer la commande : ses `sudo` profitent de l'autorisation fraîche, sans
 /// rien lire de plus.
@@ -344,7 +336,7 @@ async fn run(args: &Value) -> Result<Value, String> {
     )
     .await?;
     let rendre_main = RENDRE_MAIN.min(Duration::from_secs(delai) + MARGE_DEMARRAGE);
-    let (r, fin) = crate::sessions::attendre_avec(&id, rendre_main, Some(&semble_invite)).await?;
+    let (r, fin) = crate::sessions::attendre(&id, rendre_main, false).await?;
     let sortie = r["output"].as_str().unwrap_or_default().to_string();
     let mut rep = json!({
         "distro": distro,
@@ -373,16 +365,16 @@ async fn run(args: &Value) -> Result<Value, String> {
             // garder wsl_run bloqué jusqu'au délai.
             rep["running"] = json!(true);
             rep["session"] = json!(id);
-            let bas = sortie.to_lowercase();
-            let mdp_demande = utilise_sudo(commande)
-                && !avec_mdp
-                && (bas.contains("password for")
-                    || bas.contains("a terminal is required")
-                    || bas.contains("a password is required"));
+            for cle in ["waiting", "question", "secret", "highlighted"] {
+                if let Some(valeur) = r.get(cle) {
+                    rep[cle] = valeur.clone();
+                }
+            }
+            let mdp_demande = utilise_sudo(commande) && !avec_mdp && r["secret"] == json!(true);
             rep["note"] = json!(if mdp_demande {
                 format!("sudo attend un mot de passe. Relancez avec sudo_password = {{{{secret:wsl-sudo-{distro}}}}} (s'il n'est pas encore dans le coffre, ask_secret le fait saisir à l'utilisateur sans que vous le voyiez), demandez wsl_allow_sudo, ou répondez à la session avec wsl_send (input = {{{{secret:wsl-sudo-{distro}}}}}).")
             } else {
-                "La commande attend une réponse (question, menu, mot de passe) : répondez avec wsl_send (input, ou keys pour un menu plein écran), relisez la suite avec wsl_read, ou arrêtez-la avec wsl_stop.".to_string()
+                r["note"].as_str().unwrap_or_default().to_string()
             });
         }
         crate::sessions::FinAtteinte::Delai
@@ -409,75 +401,6 @@ async fn run(args: &Value) -> Result<Value, String> {
         }
     }
     Ok(rep)
-}
-
-/// La fin de la sortie (déjà nettoyée) ressemble-t-elle à une invitation à
-/// répondre : question, menu, mot de passe ? C'est ce qui rend la main au
-/// modèle dans `wsl_run`, au lieu de le laisser bloqué jusqu'au délai. Jugée
-/// sur la queue, comme un humain qui regarde ce que la commande vient d'écrire.
-pub fn semble_invite(sortie: &str) -> bool {
-    let bas = sortie.to_lowercase();
-    const MOTIFS: &[&str] = &[
-        "[y/n]",
-        "(y/n)",
-        "y/n]",
-        "[yes/no]",
-        "[oui/non]",
-        "<yes>",
-        "[ yes ]",
-        "[ok]",
-        "[ ok ]",
-        "[sudo]",
-        "password for",
-        "a terminal is required",
-        "a password is required",
-        "mot de passe",
-        "press enter",
-        "appuyez sur",
-        "voulez-vous",
-        "do you want",
-        "are you sure",
-        "should ",
-        "(default",
-        "[default",
-    ];
-    let queue: String = bas
-        .chars()
-        .rev()
-        .take(600)
-        .collect::<Vec<_>>()
-        .into_iter()
-        .rev()
-        .collect();
-    if MOTIFS.iter().any(|m| queue.contains(m)) {
-        return true;
-    }
-    // Une question écrite en toutes lettres : la dernière ligne non vide se
-    // termine par « ? », ou ouvre une saisie (« Nom du réseau : »).
-    sortie
-        .lines()
-        .rev()
-        .find(|l| !l.trim().is_empty())
-        .is_some_and(|l| {
-            let l = l.trim_end();
-            l.ends_with('?') || l.ends_with(':')
-        })
-}
-
-/// WSL glisse ses propres avis dans la sortie d'erreur (« wsl: Failed to
-/// start the systemd user session… ») : ils ne viennent pas de la commande,
-/// et le modèle les prenait pour un échec.
-pub fn separer_avis_wsl(stderr: &str) -> (String, Vec<String>) {
-    let mut avis = Vec::new();
-    let mut reste = Vec::new();
-    for ligne in stderr.lines() {
-        if ligne.starts_with("wsl: ") {
-            avis.push(ligne.trim_start_matches("wsl: ").to_string());
-        } else {
-            reste.push(ligne);
-        }
-    }
-    (reste.join("\n"), avis)
 }
 
 /// Lire un fichier entier (pour le modifier).
@@ -910,48 +833,12 @@ mod tests {
     }
 
     #[test]
-    fn les_avis_de_wsl_sont_mis_a_part() {
-        let (reste, avis) =
-            separer_avis_wsl("wsl: Failed to start the systemd user session for 'a'.\nerreur: x");
-        assert_eq!(reste, "erreur: x");
-        assert_eq!(avis, ["Failed to start the systemd user session for 'a'."]);
-    }
-
-    #[test]
     fn reconnait_les_chemins_windows() {
         assert!(est_windows(r"C:\Users\a"));
         assert!(est_windows("d:/projets"));
         assert!(est_windows(r"\\wsl.localhost\Ubuntu\home"));
         assert!(!est_windows("/home/a"));
         assert!(!est_windows("~/projet"));
-    }
-
-    #[test]
-    fn une_invite_rend_la_main_au_modele() {
-        // La question debconf de tshark, telle qu'un terminal la montre.
-        assert!(semble_invite(
-            "│ Should non-superusers be able to capture packets?\n│\n│  <Yes>                       <No>\n"
-        ));
-        assert!(semble_invite("Do you want to continue? [Y/n] "));
-        assert!(semble_invite("Voulez-vous continuer ? [O/n]"));
-        assert!(semble_invite(
-            "Configuration de tshark\n[sudo] password for tealo : "
-        ));
-        assert!(semble_invite("Répertoire d'installation : "));
-        assert!(semble_invite("Press ENTER to continue"));
-        assert!(semble_invite("  [ Ok ]   [ Cancel ]"));
-        // Un dossier de travail, un journal : rien à répondre.
-        assert!(!semble_invite(
-            "total 12\ndrwxr-xr-x 2 tealo 4096 Oct 18 10:00 src\n"
-        ));
-        assert!(!semble_invite("Get:1 http://archive.ubuntu.com/ubuntu jammy/main amd64 [100 kB]\nFetched 100 kB in 1s\n"));
-        assert!(!semble_invite(
-            "Compiling morph v0.1.0\nwarning: unused variable\n"
-        ));
-        // C'est la fin qui compte : une question enterrée loin sous la suite
-        // ne doit pas faire rendre la main.
-        let loin = format!("Continue ? [Y/n]\n{}\n", "ligne de journal\n".repeat(60));
-        assert!(!semble_invite(&loin));
     }
 
     #[test]

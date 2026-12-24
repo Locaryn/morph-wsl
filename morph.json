@@ -3,7 +3,7 @@
   "apiVersion": "0.1",
   "name": "morph-wsl",
   "displayName": "WSL",
-  "version": "0.1.0-beta.7",
+  "version": "0.1.0-beta.8",
   "description": "Donne au modèle l'accès à vos distributions WSL (Ubuntu, Debian…) : exécuter des commandes bash (sudo compris), créer, modifier, déplacer et supprimer des fichiers Linux, parcourir les dossiers, convertir les chemins entre Windows et Linux. Seules les commandes qui détruiraient le système sont bloquées ; le reste passe par l'approbation de Locaryn.",
   "author": "Locaryn Team",
   "license": "Apache-2.0",
@@ -56,6 +56,14 @@
   "beta": true,
   "stability": "untested",
   "versions": [
+    {
+      "version": "0.1.0-beta.8",
+      "is_beta": true,
+      "summary": "Programmes interactifs jusqu'au bout : l'écran d'un menu ou d'une barre de progression est rendu tel qu'il s'affiche, la sortie suit en direct, et une distribution éteinte annonce son démarrage.",
+      "tag": "v0.1.0-beta.8",
+      "released_at": "2026-12-24",
+      "install_source": "Locaryn/morph-wsl#v0.1.0-beta.8"
+    },
     {
       "version": "0.1.0-beta.7",
       "is_beta": true,

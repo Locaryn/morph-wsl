@@ -1,6 +1,11 @@
 //! Serveur MCP stdio du morph WSL : le modèle travaille dans les
 //! distributions Linux de l'utilisateur (commandes, fichiers, chemins).
 
+mod affichage;
+// Une copie de l'écran de Locaryn, dont ce morph ne lit pas tout.
+#[allow(dead_code)]
+mod ecran;
+mod invite;
 mod mcp;
 mod sessions;
 mod tools;

@@ -11,33 +11,36 @@
 
 use std::collections::HashMap;
 use std::process::Stdio;
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use std::time::{Duration, Instant};
 
+use crate::affichage::{Affichage, COLONNES, RANGS};
+use crate::invite::Attente;
 use serde_json::{json, Value};
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 
 /// Sessions ouvertes au plus : chacune garde un processus WSL vivant.
 const SESSIONS_MAX: usize = 8;
 /// Durée de vie d'une session, sans exception.
 const VIE_MAX_S: u64 = 3600;
-/// Sortie gardée par session (la fin).
-const TAMPON_MAX: usize = 400_000;
-/// Silence après lequel on considère que le programme attend une entrée.
+/// Silence après lequel `wsl_start` rend la main sans avoir vu de question.
 const SILENCE: Duration = Duration::from_millis(1500);
+/// Entre deux regards sur le programme, donc entre deux envois à Locaryn.
+const CADENCE: Duration = Duration::from_millis(200);
 
 struct Session {
     _enfant: tokio::process::Child,
     entree: Option<tokio::process::ChildStdin>,
-    tampon: Arc<Mutex<Vec<u8>>>,
-    /// Octets déjà rendus au modèle.
-    lu: usize,
+    affichage: Arc<Mutex<Affichage>>,
     /// Code de sortie, une fois le programme terminé.
     fin: Arc<Mutex<Option<Option<i32>>>>,
-    /// Dernière fois que le programme a écrit.
-    vu: Arc<Mutex<Instant>>,
     distro: String,
     commande: String,
+}
+
+fn verrou(a: &Mutex<Affichage>) -> MutexGuard<'_, Affichage> {
+    // Un verrou empoisonné ne garde qu'un affichage : on le reprend.
+    a.lock().unwrap_or_else(|e| e.into_inner())
 }
 
 fn sessions() -> &'static tokio::sync::Mutex<HashMap<String, Session>> {
@@ -53,134 +56,92 @@ fn attente(args: &Value, defaut: u64) -> Duration {
     Duration::from_secs(args["wait_s"].as_u64().unwrap_or(defaut).clamp(1, 120))
 }
 
-/// Retirer les séquences d'un terminal (couleurs, curseur) et les retours
-/// chariot : le modèle lit du texte, pas un écran.
-pub fn nettoyer(brut: &str) -> String {
-    let mut sortie = String::with_capacity(brut.len());
-    let mut c = brut.chars().peekable();
-    while let Some(x) = c.next() {
-        match x {
-            '\u{1b}' => match c.peek() {
-                Some('[') => {
-                    c.next();
-                    for y in c.by_ref() {
-                        if ('@'..='~').contains(&y) {
-                            break;
-                        }
-                    }
-                }
-                Some(']') => {
-                    c.next();
-                    for y in c.by_ref() {
-                        if y == '\u{7}' {
-                            break;
-                        }
-                    }
-                }
-                _ => {
-                    c.next();
-                }
-            },
-            '\r' => {
-                if c.peek() != Some(&'\n') {
-                    // Un retour chariot seul réécrit la ligne (barre de
-                    // progression) : on passe à la ligne.
-                    sortie.push('\n');
-                }
-            }
-            _ => sortie.push(x),
-        }
-    }
-    sortie
-}
-
 /// Ce qui met fin à l'attente sur une session.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum FinAtteinte {
     /// Le programme s'est terminé (son code de sortie est rendu).
     Terminee,
-    /// Il s'est tu sans finir : il attend sans doute une entrée.
+    /// Il pose une question, ou s'est tu (pour `wsl_start`).
     Invite,
     /// Le délai de l'appelant est écoulé (le programme peut encore tourner).
     Delai,
 }
 
-/// Attendre que le programme écrive puis se taise, se termine, ou que le
-/// délai passe ; pendant ce temps, sa sortie part en direct à Locaryn.
-async fn attendre(id: &str, delai: Duration) -> Result<Value, String> {
-    attendre_avec(id, delai, None).await.map(|(v, _)| v)
+/// L'appel est abandonné en route (la personne arrête la réponse) : le
+/// programme qu'il attendait s'arrête avec lui.
+struct Abandon<'a> {
+    session: &'a str,
+    mene_au_bout: bool,
 }
 
-/// Comme [`attendre`], mais rend aussi compte de la raison du réveil.
-///
-/// `invite`, fourni par `wsl_run`, reçoit la fin de la sortie (nettoyée) :
-/// tant qu'il répond faux, un silence est un simple temps mort et on attend
-/// la fin ou le délai — une compilation peut se taire un moment. S'il répond
-/// vrai, la fin ressemble à une question (« Continue ? [Y/n] », mot de passe,
-/// menu) : le modèle gagne à y répondre avec `wsl_send` plutôt qu'à attendre
-/// que le délai tombe.
-pub(crate) async fn attendre_avec(
+impl Drop for Abandon<'_> {
+    fn drop(&mut self) {
+        if self.mene_au_bout {
+            return;
+        }
+        let session = self.session.to_string();
+        tokio::spawn(async move { sessions().lock().await.remove(&session) });
+    }
+}
+
+/// Attendre que le programme pose une question, se termine, ou que le délai
+/// passe ; pendant ce temps, sa sortie part en direct à Locaryn. `silence` :
+/// un simple silence rend aussi la main (`wsl_start`, dont le programme est
+/// interactif par nature). Une compilation peut se taire un moment.
+pub(crate) async fn attendre(
     id: &str,
     delai: Duration,
-    invite: Option<&dyn Fn(&str) -> bool>,
+    silence: bool,
 ) -> Result<(Value, FinAtteinte), String> {
     let debut = Instant::now();
-    let mut envoye = {
-        let s = sessions().lock().await;
-        s.get(id).map(|x| x.lu).ok_or_else(|| inconnue(id))?
+    let mut garde = Abandon {
+        session: id,
+        mene_au_bout: false,
     };
-    let fin;
-    loop {
-        tokio::time::sleep(Duration::from_millis(250)).await;
-        let (longueur, fini, vu) = {
-            let s = sessions().lock().await;
-            let x = s.get(id).ok_or_else(|| inconnue(id))?;
-            let l = x.tampon.lock().map(|t| t.len()).unwrap_or(0);
-            let fini = x.fin.lock().ok().and_then(|f| *f).is_some();
-            let vu = x.vu.lock().map(|v| *v).unwrap_or_else(|_| Instant::now());
-            (l, fini, vu)
+    let fin = loop {
+        tokio::time::sleep(CADENCE).await;
+        let mut s = sessions().lock().await;
+        let x = s.get_mut(id).ok_or_else(|| inconnue(id))?;
+        let fini = x.fin.lock().ok().and_then(|f| *f).is_some();
+        let (direct, reponses, question) = {
+            let mut a = verrou(&x.affichage);
+            let muet = silence && a.muet_depuis(SILENCE) && debut.elapsed() >= SILENCE;
+            (
+                a.prendre_le_direct(),
+                a.prendre_reponses(),
+                muet || a.question_neuve(),
+            )
         };
-        if longueur > envoye {
-            let nouveau = {
-                let s = sessions().lock().await;
-                let x = s.get(id).ok_or_else(|| inconnue(id))?;
-                let t = x.tampon.lock().unwrap();
-                String::from_utf8_lossy(&t[envoye.min(t.len())..]).into_owned()
-            };
-            crate::mcp::progres(&crate::tools::sans_avis_wsl(&nettoyer(&nouveau)));
-            envoye = longueur;
-        }
-        if fini {
-            fin = FinAtteinte::Terminee;
-            break;
-        }
-        if debut.elapsed() >= delai {
-            fin = FinAtteinte::Delai;
-            break;
-        }
-        let a_ecrit = longueur > 0;
-        if a_ecrit && vu.elapsed() >= SILENCE && debut.elapsed() >= SILENCE {
-            let prend = match invite {
-                None => true,
-                Some(f) => {
-                    // La fin de la sortie, telle que le modèle la lira.
-                    let queue = {
-                        let s = sessions().lock().await;
-                        let x = s.get(id).ok_or_else(|| inconnue(id))?;
-                        let t = x.tampon.lock().unwrap();
-                        let debut_queue = t.len().saturating_sub(2_000);
-                        String::from_utf8_lossy(&t[debut_queue..]).into_owned()
-                    };
-                    f(&nettoyer(&queue))
-                }
-            };
-            if prend {
-                fin = FinAtteinte::Invite;
-                break;
+        crate::mcp::progres(&direct);
+        if let Some(e) = x.entree.as_mut().filter(|_| !reponses.is_empty() && !fini) {
+            if let Err(e) = e.write_all(&reponses).await {
+                eprintln!("réponse du terminal non remise : {e}");
             }
         }
-    }
+        if fini {
+            break FinAtteinte::Terminee;
+        }
+        if question {
+            break FinAtteinte::Invite;
+        }
+        if debut.elapsed() >= delai {
+            break FinAtteinte::Delai;
+        }
+    };
+    garde.mene_au_bout = true;
     Ok((rendre(id).await?, fin))
+}
+
+/// `waiting`, et la question posée : ce que Locaryn montre à la personne.
+fn decrire_attente(r: &mut Value, attente: &Attente) {
+    r["waiting"] = json!(true);
+    r["question"] = json!(attente.texte());
+    r["secret"] = json!(attente.secrete());
+    r["note"] = json!(match attente {
+        Attente::Menu { .. } => "Le programme montre un menu : wsl_send avec keys (up, down, space, tab, enter), relisez avec wsl_read, ou arrêtez-le avec wsl_stop.",
+        a if a.secrete() => "Le programme demande un mot de passe : wsl_send avec input = {{secret:nom}} (ask_secret le fait saisir à l'utilisateur s'il manque au coffre), ou wsl_stop.",
+        _ => "Le programme attend une réponse : répondez avec wsl_send (input), relisez avec wsl_read, ou arrêtez-le avec wsl_stop.",
+    });
 }
 
 fn inconnue(id: &str) -> String {
@@ -191,14 +152,6 @@ fn inconnue(id: &str) -> String {
 async fn rendre(id: &str) -> Result<Value, String> {
     let mut s = sessions().lock().await;
     let x = s.get_mut(id).ok_or_else(|| inconnue(id))?;
-    let (nouveau, total) = {
-        let t = x.tampon.lock().unwrap();
-        (
-            String::from_utf8_lossy(&t[x.lu.min(t.len())..]).into_owned(),
-            t.len(),
-        )
-    };
-    x.lu = total;
     // Les flux sont fermés mais le code n'est pas encore lu : le processus
     // finit de sortir, on l'attend un instant plutôt que de rendre « null ».
     if x.fin.lock().ok().and_then(|f| *f) == Some(None) {
@@ -211,18 +164,27 @@ async fn rendre(id: &str) -> Result<Value, String> {
         }
     }
     let fin = x.fin.lock().ok().and_then(|f| *f);
-    let silencieux = x.vu.lock().unwrap().elapsed() >= SILENCE;
-    // Les avis de WSL (« wsl: Failed to start the systemd user session… »)
-    // ne viennent pas de la commande : à part, comme dans wsl_run.
-    let propre = nettoyer(&nouveau);
-    let (reste, avis) = crate::tools::separer_avis_wsl(&propre);
+    let (sortie, avis, attente, choisies) = {
+        let mut a = verrou(&x.affichage);
+        let attente = fin.is_none().then(|| a.attente()).flatten();
+        a.rendre(attente.clone());
+        let choisies = matches!(attente, Some(Attente::Menu { .. }))
+            .then(|| a.surlignes())
+            .unwrap_or_default();
+        (a.lire(), a.prendre_les_avis(), attente, choisies)
+    };
     let mut r = json!({
         "session": id,
         "distro": x.distro,
         "command": x.commande,
-        "output": crate::tools::tronque(&reste),
+        "output": crate::tools::tronque(&sortie),
         "running": fin.is_none(),
     });
+    // Les avis de WSL (« wsl: Failed to start the systemd user session… »)
+    // ne viennent pas de la commande : à part, comme dans wsl_run.
+    if !choisies.is_empty() {
+        r["highlighted"] = json!(choisies);
+    }
     if !avis.is_empty() {
         r["wsl_notice"] = json!(avis.join("\n"));
     }
@@ -233,12 +195,13 @@ async fn rendre(id: &str) -> Result<Value, String> {
         }
         // Une question à l'écran : on le dit. Un simple silence (compilation,
         // téléchargement) n'en est pas une : relire suffit.
-        None if silencieux && crate::tools::semble_invite(&propre) => {
-            r["note"] = json!("Le programme attend une réponse : répondez avec wsl_send (input, ou keys pour un menu), relisez avec wsl_read, ou arrêtez-le avec wsl_stop.");
-        }
-        None => {
-            r["note"] = json!("Le programme travaille encore : relisez la suite avec wsl_read.");
-        }
+        None => match &attente {
+            Some(a) => decrire_attente(&mut r, a),
+            None => {
+                r["note"] =
+                    json!("Le programme travaille encore : relisez la suite avec wsl_read.");
+            }
+        },
     }
     Ok(r)
 }
@@ -270,7 +233,7 @@ pub async fn start(args: &Value) -> Result<Value, String> {
         VIE_MAX_S,
     )
     .await?;
-    attendre(&id, attente(args, 5)).await
+    attendre(&id, attente(args, 5), true).await.map(|(v, _)| v)
 }
 
 /// Lancer une commande dans un pseudo-terminal et rendre l'identifiant de sa
@@ -310,13 +273,16 @@ pub(crate) async fn lancer(
     let avec_sudo = mot_de_passe.is_some() && crate::tools::utilise_sudo(commande);
     // `stty -echo` d'abord : le pseudo-terminal réaffiche tout ce qu'on lui
     // écrit, et un mot de passe sudo ne doit jamais revenir dans la sortie.
+    // Une taille d'écran connue : sans elle, les barres et les menus se
+    // dessinent pour un terminal de zéro colonne.
+    let taille = format!("stty cols {COLONNES} rows {RANGS} 2>/dev/null; ");
     let lancee = if avec_sudo {
         format!(
-            "stty -echo 2>/dev/null; {}",
+            "{taille}stty -echo 2>/dev/null; {}",
             crate::tools::prefixe_sudo(commande)
         )
     } else {
-        commande.to_string()
+        format!("{taille}{commande}")
     };
     let a = crate::wsl::exec_args(
         &distro,
@@ -339,52 +305,34 @@ pub(crate) async fn lancer(
         .spawn()
         .map_err(|e| format!("wsl.exe introuvable ({e})"))?;
     let entree = enfant.stdin.take();
-    let tampon = Arc::new(Mutex::new(Vec::new()));
-    let vu = Arc::new(Mutex::new(Instant::now()));
+    let affichage = Arc::new(Mutex::new(Affichage::nouveau()));
     let fin = Arc::new(Mutex::new(None));
-    let flux: Vec<Box<dyn tokio::io::AsyncRead + Unpin + Send>> = vec![
-        Box::new(enfant.stdout.take().ok_or("stdout indisponible")?),
-        Box::new(enfant.stderr.take().ok_or("stderr indisponible")?),
+    let sortie = enfant.stdout.take().ok_or("stdout indisponible")?;
+    let erreurs = enfant.stderr.take().ok_or("stderr indisponible")?;
+    let lectures = [
+        tokio::spawn(lire_la_sortie(sortie, affichage.clone())),
+        tokio::spawn(lire_les_erreurs(erreurs, affichage.clone())),
     ];
-    let lecteurs = Arc::new(std::sync::atomic::AtomicUsize::new(flux.len()));
-    for mut f in flux {
-        let (tampon, vu, fin, lecteurs) =
-            (tampon.clone(), vu.clone(), fin.clone(), lecteurs.clone());
-        tokio::spawn(async move {
-            let mut buf = [0u8; 8192];
-            while let Ok(n) = f.read(&mut buf).await {
-                if n == 0 {
-                    break;
-                }
-                if let Ok(mut t) = tampon.lock() {
-                    t.extend_from_slice(&buf[..n]);
-                    if t.len() > TAMPON_MAX {
-                        let trop = t.len() - TAMPON_MAX;
-                        t.drain(..trop);
-                    }
-                }
-                if let Ok(mut v) = vu.lock() {
-                    *v = Instant::now();
-                }
+    let close = fin.clone();
+    tokio::spawn(async move {
+        for lecture in lectures {
+            if let Err(e) = lecture.await {
+                eprintln!("lecture du programme interrompue : {e}");
             }
-            // Le dernier flux fermé : le programme est terminé.
-            if lecteurs.fetch_sub(1, std::sync::atomic::Ordering::SeqCst) == 1 {
-                if let Ok(mut f) = fin.lock() {
-                    f.get_or_insert(None);
-                }
-            }
-        });
-    }
+        }
+        // Les deux flux fermés : le programme est terminé.
+        if let Ok(mut f) = close.lock() {
+            f.get_or_insert(None);
+        }
+    });
     let id = format!("s{}", rand_id());
     sessions().lock().await.insert(
         id.clone(),
         Session {
             _enfant: enfant,
             entree,
-            tampon,
-            lu: 0,
+            affichage,
             fin,
-            vu,
             distro,
             commande: commande.to_string(),
         },
@@ -423,6 +371,32 @@ pub(crate) async fn lancer(
     Ok(id)
 }
 
+async fn lire_la_sortie(mut flux: tokio::process::ChildStdout, affichage: Arc<Mutex<Affichage>>) {
+    let mut bloc = vec![0u8; 64 * 1024];
+    let mut attente = Vec::new();
+    while let Ok(n) = flux.read(&mut bloc).await {
+        if n == 0 {
+            break;
+        }
+        attente.extend_from_slice(&bloc[..n]);
+        verrou(&affichage).ecrire(&crate::wsl::prendre_utf8(&mut attente));
+    }
+}
+
+/// `wsl.exe` y écrit ses avis, ligne par ligne ; la sortie du programme, elle,
+/// passe tout entière par le pseudo-terminal.
+async fn lire_les_erreurs(flux: tokio::process::ChildStderr, affichage: Arc<Mutex<Affichage>>) {
+    let mut flux = BufReader::new(flux);
+    let mut ligne = Vec::new();
+    while let Ok(n) = flux.read_until(b'\n', &mut ligne).await {
+        if n == 0 {
+            break;
+        }
+        verrou(&affichage).ecrire_erreur(&String::from_utf8_lossy(&ligne));
+        ligne.clear();
+    }
+}
+
 fn rand_id() -> String {
     use std::sync::atomic::{AtomicU64, Ordering};
     static N: AtomicU64 = AtomicU64::new(0);
@@ -459,17 +433,32 @@ fn touche_vers_octets(nom: &str) -> Option<&'static [u8]> {
     })
 }
 
+/// Un programme en ncurses (`dialog`) demande les flèches sous leur autre
+/// forme : `ESC O A` au lieu de `ESC [ A`.
+fn selon_le_mode(sequence: &[u8], application: bool) -> Vec<u8> {
+    match sequence {
+        [0x1b, b'[', lettre] if application => vec![0x1b, b'O', *lettre],
+        _ => sequence.to_vec(),
+    }
+}
+
 pub async fn send(args: &Value) -> Result<Value, String> {
     let id = texte(args, "session").ok_or("session est obligatoire (rendue par wsl_start)")?;
     let mut octets: Vec<u8> = Vec::new();
     if args["ctrl_c"] == json!(true) {
         octets.push(0x03);
     } else if let Some(touches) = args.get("keys").and_then(Value::as_array) {
+        let application = {
+            let s = sessions().lock().await;
+            let x = s.get(id).ok_or_else(|| inconnue(id))?;
+            let mode = verrou(&x.affichage).fleches_application();
+            mode
+        };
         // Une suite de touches : naviguer dans un menu (flèches, espace, tab…).
         for t in touches {
             let Some(nom) = t.as_str() else { continue };
             match touche_vers_octets(nom) {
-                Some(seq) => octets.extend_from_slice(seq),
+                Some(seq) => octets.extend(selon_le_mode(seq, application)),
                 None => return Err(format!(
                     "touche inconnue « {nom} » : up, down, left, right, space, tab, enter, esc, backspace, home, end, pageup, pagedown"
                 )),
@@ -498,15 +487,11 @@ pub async fn send(args: &Value) -> Result<Value, String> {
             .await
             .map_err(|e| format!("écriture refusée : {e} (le programme s'est peut-être arrêté)"))?;
         let _ = e.flush().await;
-        if let Ok(mut v) = x.vu.lock() {
-            *v = Instant::now();
-        };
+        verrou(&x.affichage).repondu();
     }
     // Après une réponse, on attend la question suivante ou la fin, pas le
     // premier silence.
-    attendre_avec(id, attente(args, 15), Some(&crate::tools::semble_invite))
-        .await
-        .map(|(v, _)| v)
+    attendre(id, attente(args, 15), false).await.map(|(v, _)| v)
 }
 
 pub async fn read(args: &Value) -> Result<Value, String> {
@@ -514,9 +499,7 @@ pub async fn read(args: &Value) -> Result<Value, String> {
     // Un silence seul ne rend pas la main : une compilation se tait des
     // dizaines de secondes, et chaque relecture coûtait une action au modèle.
     // On rend à la fin, à une question, ou au bout de `wait_s`.
-    attendre_avec(id, attente(args, 30), Some(&crate::tools::semble_invite))
-        .await
-        .map(|(v, _)| v)
+    attendre(id, attente(args, 30), false).await.map(|(v, _)| v)
 }
 
 pub async fn stop(args: &Value) -> Result<Value, String> {
@@ -530,8 +513,6 @@ pub async fn stop(args: &Value) -> Result<Value, String> {
 
 #[cfg(test)]
 mod tests {
-    use super::nettoyer;
-
     #[test]
     fn les_touches_de_navigation_deviennent_des_sequences() {
         assert_eq!(super::touche_vers_octets("down"), Some(&b"\x1b[B"[..]));
@@ -541,13 +522,9 @@ mod tests {
     }
 
     #[test]
-    fn la_sortie_d_un_terminal_devient_du_texte() {
-        assert_eq!(
-            nettoyer("\u{1b}[1;32mOK\u{1b}[0m\r\nDo you want to continue? [Y/n] "),
-            "OK\nDo you want to continue? [Y/n] "
-        );
-        // Une barre de progression qui se réécrit passe à la ligne.
-        assert_eq!(nettoyer("10%\r50%\r100%\r\n"), "10%\n50%\n100%\n");
-        assert_eq!(nettoyer("\u{1b}]0;titre\u{7}prompt$ "), "prompt$ ");
+    fn les_fleches_suivent_le_mode_du_programme() {
+        assert_eq!(super::selon_le_mode(b"\x1b[B", false), b"\x1b[B");
+        assert_eq!(super::selon_le_mode(b"\x1b[B", true), b"\x1bOB");
+        assert_eq!(super::selon_le_mode(b"\x1b[5~", true), b"\x1b[5~");
     }
 }

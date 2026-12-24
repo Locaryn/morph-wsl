@@ -2,9 +2,10 @@
 //! `locaryn-morph-kit`, le reste de la caisse (Laya) ne servant pas ici.
 
 use serde_json::{json, Value};
+use std::collections::VecDeque;
 use std::future::Future;
 use std::io::Write;
-use tokio::io::{AsyncBufReadExt, BufReader};
+use tokio::io::{AsyncBufRead, AsyncBufReadExt, BufReader, Lines};
 
 /// Contenu texte d'une réponse d'outil.
 pub fn text_content(value: &Value) -> Value {
@@ -44,7 +45,13 @@ pub fn progres(message: &str) {
     let notification = json!({
         "jsonrpc": "2.0",
         "method": "notifications/progress",
-        "params": { "progressToken": jeton, "progress": rang, "message": message }
+        "params": {
+            "progressToken": jeton,
+            "progress": rang,
+            "message": message,
+            // La sortie brute d'un programme, pas une phrase d'état.
+            "_meta": { "output": true }
+        }
     });
     if let Ok(ligne) = serde_json::to_string(&notification) {
         let mut sortie = std::io::stdout().lock();
@@ -70,12 +77,29 @@ where
     Fut: Future<Output = Result<Value, String>>,
 {
     let mut lines = BufReader::new(tokio::io::stdin()).lines();
-    while let Ok(Some(line)) = lines.next_line().await {
+    let mut recues = VecDeque::new();
+    loop {
+        let line = match recues.pop_front() {
+            Some(ligne) => ligne,
+            None => match lines.next_line().await {
+                Ok(Some(ligne)) => ligne,
+                _ => return,
+            },
+        };
         if line.trim().is_empty() {
             continue;
         }
         let response = match serde_json::from_str::<Value>(&line) {
-            Ok(request) => handle(&request, server_name, version, &tools, &call).await,
+            Ok(request) => {
+                let reponse = handle(&request, server_name, version, &tools, &call);
+                match sauf_annulation(&request["id"], reponse, &mut lines, &mut recues).await {
+                    Some(reponse) => reponse,
+                    None => {
+                        poser_le_jeton(None);
+                        continue;
+                    }
+                }
+            }
             Err(error) => error_response(Value::Null, -32700, format!("JSON invalide : {error}")),
         };
         if response.is_null() {
@@ -88,6 +112,41 @@ where
                 return;
             }
         }
+    }
+}
+
+/// Mener un appel à sa réponse, sauf si Locaryn l'annule en route
+/// (`notifications/cancelled`) : `None`, et ce qu'il faisait s'arrête. Les
+/// autres lignes reçues entre-temps attendent leur tour.
+async fn sauf_annulation<R: AsyncBufRead + Unpin>(
+    id: &Value,
+    appel: impl Future<Output = Value>,
+    lignes: &mut Lines<R>,
+    recues: &mut VecDeque<String>,
+) -> Option<Value> {
+    tokio::pin!(appel);
+    let mut ouverte = true;
+    loop {
+        tokio::select! {
+            reponse = &mut appel => return Some(reponse),
+            ligne = lignes.next_line(), if ouverte => match ligne {
+                Ok(Some(ligne)) if annule(&ligne, id) => return None,
+                Ok(Some(ligne)) => recues.push_back(ligne),
+                _ => ouverte = false,
+            }
+        }
+    }
+}
+
+fn annule(ligne: &str, id: &Value) -> bool {
+    serde_json::from_str::<Value>(ligne).is_ok_and(|m| {
+        m["method"] == "notifications/cancelled" && !id.is_null() && m["params"]["requestId"] == *id
+    })
+}
+
+fn poser_le_jeton(jeton: Option<Value>) {
+    if let Ok(mut j) = JETON.lock() {
+        *j = jeton;
     }
 }
 
@@ -128,13 +187,9 @@ where
                 .get("arguments")
                 .cloned()
                 .unwrap_or_else(|| json!({}));
-            if let Ok(mut j) = JETON.lock() {
-                *j = params.pointer("/_meta/progressToken").cloned();
-            }
+            poser_le_jeton(params.pointer("/_meta/progressToken").cloned());
             let resultat = call(name, args).await;
-            if let Ok(mut j) = JETON.lock() {
-                *j = None;
-            }
+            poser_le_jeton(None);
             match resultat {
                 Ok(value) => success(id, text_content(&value)),
                 Err(error) => error_response(id, -32000, error),
@@ -158,6 +213,24 @@ mod tests {
         .await;
         assert_eq!(rep["error"]["message"], "inconnu : x");
         assert_eq!(rep["id"], 7);
+    }
+
+    #[tokio::test]
+    async fn un_appel_annule_s_arrete_et_les_autres_attendent_leur_tour() {
+        let entree = concat!(
+            r#"{"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":6}}"#,
+            "\n",
+            r#"{"jsonrpc":"2.0","id":8,"method":"tools/list"}"#,
+            "\n",
+            r#"{"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":7}}"#,
+            "\n",
+        );
+        let mut lignes = BufReader::new(entree.as_bytes()).lines();
+        let mut recues = VecDeque::new();
+        let sans_fin = std::future::pending::<Value>();
+        let rep = sauf_annulation(&json!(7), sans_fin, &mut lignes, &mut recues).await;
+        assert!(rep.is_none());
+        assert_eq!(recues.len(), 2);
     }
 
     #[tokio::test]
